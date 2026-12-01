@@ -10,6 +10,17 @@ from .protocol import (
 from .query import QueryEndpoint
 from .receiver import RecoveryTerminal
 from .sealer import TestSealer
+from .bulletin import (
+    BulletinDesk,
+    BulletinError,
+    Census,
+    RoundPlan,
+    RoundingConflict,
+    build_census,
+    census_from_terminal,
+    round_matrix,
+    worksheet_rows,
+)
 
 __all__ = [
     "Dependency",
@@ -20,4 +31,13 @@ __all__ = [
     "build_artifact",
     "dependency_pin",
     "write_tape",
+    "BulletinDesk",
+    "BulletinError",
+    "Census",
+    "RoundPlan",
+    "RoundingConflict",
+    "build_census",
+    "census_from_terminal",
+    "round_matrix",
+    "worksheet_rows",
 ]

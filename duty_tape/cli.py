@@ -13,6 +13,17 @@ from .protocol import ProtocolError, build_artifact, dependency_pin, seal_artifa
 from .query import QueryEndpoint, QueryError
 from .receiver import RecoveryError, RecoveryTerminal
 from .sealer import ReceiptError, TestSealer, new_revocation
+from .bulletin import (
+    AgreementError,
+    BulletinDesk,
+    BulletinError,
+    InternalOnly,
+    RoundPlan,
+    RoundingConflict,
+    census_from_terminal,
+    round_matrix,
+    worksheet_rows,
+)
 
 
 def _print_json(obj: Any) -> None:
@@ -232,6 +243,99 @@ def cmd_revoke(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_plan(args: argparse.Namespace) -> RoundPlan:
+    return RoundPlan.from_dict(json.loads(Path(args.agreement).read_text(encoding="utf-8")))
+
+
+def _bulletin_desk(args: argparse.Namespace) -> BulletinDesk:
+    return BulletinDesk(args.root, sealer=_sealer(args))
+
+
+def cmd_bulletin_census(args: argparse.Namespace) -> int:
+    consent = None
+    if args.consent:
+        consent = Path(args.consent).read_text(encoding="utf-8")
+    census = census_from_terminal(
+        args.root, consent, batch=args.batch, sealer=_sealer(args)
+    )
+    _print_json(census.to_dict(include_identities=args.internal))
+    return 2 if census.held else 0
+
+
+def cmd_bulletin_worksheet(args: argparse.Namespace) -> int:
+    if not args.internal:
+        raise InternalOnly("worksheet distribution is restricted to authorised internal seats")
+    consent = None
+    if args.consent:
+        consent = Path(args.consent).read_text(encoding="utf-8")
+    census = census_from_terminal(args.root, consent, batch=args.batch, sealer=_sealer(args))
+    if census.held:
+        _print_json(census.to_dict())
+        return 2
+    plan = _load_plan(args)
+    _print_json(
+        {
+            "batch": census.batch,
+            "base": plan.base,
+            "unrounded_counts_are_internal_only": True,
+            "rows": worksheet_rows(census, plan, internal=True),
+        }
+    )
+    return 0
+
+
+def cmd_bulletin_publish(args: argparse.Namespace) -> int:
+    consent = None
+    if args.consent:
+        consent = Path(args.consent).read_text(encoding="utf-8")
+    census = census_from_terminal(args.root, consent, batch=args.batch, sealer=_sealer(args))
+    plan = _load_plan(args)
+    outcome = _bulletin_desk(args).publish(census, plan)
+    _print_json(outcome)
+    if outcome["status"] in {"held", "conflict"}:
+        return 2
+    return 0
+
+
+def cmd_bulletin_edition(args: argparse.Namespace) -> int:
+    desk = _bulletin_desk(args)
+    if args.number is None:
+        record = desk.latest()
+        if record is None:
+            raise BulletinError("no published bulletin edition yet")
+    else:
+        record = desk.edition(args.number)
+    _print_json(record)
+    return 0
+
+
+def cmd_bulletin_verify(args: argparse.Namespace) -> int:
+    _print_json(_bulletin_desk(args).verify_page())
+    return 0
+
+
+def cmd_bulletin_appeal(args: argparse.Namespace) -> int:
+    _print_json(
+        _bulletin_desk(args).resolve_appeal(
+            args.person,
+            authorized=args.authorized,
+            batch=args.batch,
+        )
+    )
+    return 0
+
+
+def cmd_bulletin_addendum(args: argparse.Namespace) -> int:
+    _print_json(
+        _bulletin_desk(args).addendum(
+            args.edition,
+            note=args.note,
+            signed_by=args.signed_by,
+        )
+    )
+    return 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     endpoint = QueryEndpoint(
         args.root,
@@ -385,6 +489,49 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--port", type=int, default=8765)
     sp.set_defaults(func=cmd_serve)
 
+    bulletin = sub.add_parser(
+        "bulletin", help="private volunteer bulletin beside the duty lookup"
+    )
+    bsub = bulletin.add_subparsers(dest="bulletin_kind", required=True)
+
+    bc = bsub.add_parser("census", help="consented per-cell head counts (internal)")
+    bc.add_argument("--consent", required=True, help="whole-issue consent roster CSV")
+    bc.add_argument("--batch")
+    bc.add_argument("--internal", action="store_true", help="include exact identities")
+    bc.set_defaults(func=cmd_bulletin_census)
+
+    bw = bsub.add_parser("worksheet", help="internal per-cell adjacent multiples + errors")
+    bw.add_argument("--agreement", required=True)
+    bw.add_argument("--consent", required=True)
+    bw.add_argument("--batch")
+    bw.add_argument("--internal", action="store_true")
+    bw.set_defaults(func=cmd_bulletin_worksheet)
+
+    bp = bsub.add_parser("publish", help="sign one edition from a fully signed agreement")
+    bp.add_argument("--agreement", required=True)
+    bp.add_argument("--consent", required=True)
+    bp.add_argument("--batch")
+    bp.set_defaults(func=cmd_bulletin_publish)
+
+    be = bsub.add_parser("edition", help="show a published edition (latest by default)")
+    be.add_argument("number", nargs="?", type=int)
+    be.set_defaults(func=cmd_bulletin_edition)
+
+    bv = bsub.add_parser("verify", help="verify the publication page digests/receipts")
+    bv.set_defaults(func=cmd_bulletin_verify)
+
+    ba = bsub.add_parser("appeal", help="explain an authorised appellant's edition")
+    ba.add_argument("person")
+    ba.add_argument("--authorized", action="store_true")
+    ba.add_argument("--batch")
+    ba.set_defaults(func=cmd_bulletin_appeal)
+
+    bad = bsub.add_parser("addendum", help="append a signed supplement to an edition")
+    bad.add_argument("edition", type=int)
+    bad.add_argument("--note", required=True)
+    bad.add_argument("--signed-by", required=True)
+    bad.set_defaults(func=cmd_bulletin_addendum)
+
     return p
 
 
@@ -393,7 +540,17 @@ def main(argv: List[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (RecoveryError, QueryError, ReceiptError, ProtocolError, OSError) as e:
+    except (
+        RecoveryError,
+        QueryError,
+        ReceiptError,
+        ProtocolError,
+        OSError,
+        BulletinError,
+        AgreementError,
+        InternalOnly,
+        RoundingConflict,
+    ) as e:
         _print_json({"error": str(e)})
         return 1
 

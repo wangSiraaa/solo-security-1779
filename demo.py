@@ -21,6 +21,14 @@ from duty_tape.protocol import (
 from duty_tape.query import QueryEndpoint
 from duty_tape.receiver import RecoveryTerminal
 from duty_tape.sealer import TestSealer, new_revocation
+from duty_tape.bulletin import (
+    BulletinDesk,
+    RoundPlan,
+    RoundingConflict,
+    build_census,
+    round_matrix,
+    worksheet_rows,
+)
 
 ROOT = Path(__file__).resolve().parent
 EXAMPLES = ROOT / "examples"
@@ -171,7 +179,105 @@ def main() -> None:
     p2 = QueryEndpoint(mixed_state).person("p2", "2026-11-27")
     print("After exact A locker arrives, p2 =>", p2["locker_number"])
 
+    demo_bulletin(demo_root, state)
+
     print("\nAll demo assertions/queries completed. Run `python3 -m unittest discover -s tests -v`.")
+
+
+def demo_bulletin(demo_root: Path, state: Path) -> None:
+    """Volunteer bulletin beside the duty lookup: consent + controlled rounding."""
+    print_header("7. Volunteer bulletin: consented cells, controlled rounding, signed page")
+
+    # Consented cells: day/A=3, day/B=1, night/A=1, night/B=3.  p9 declined
+    # publication and is silently excluded.
+    duty_csv = "date,shift,person_id,locker_id,is_primary\n" + "".join(
+        f"2026-12-01,{shift},{pid},{lid},1\n"
+        for pid, shift, lid in [
+            ("p1", "day", "L1"),
+            ("p3", "day", "L1"),
+            ("p4", "day", "L1"),
+            ("p2", "day", "L2"),
+            ("p5", "night", "L1"),
+            ("p6", "night", "L2"),
+            ("p7", "night", "L2"),
+            ("p8", "night", "L2"),
+            ("p9", "night", "L2"),
+        ]
+    )
+    contacts_csv = "person_id,name,abbr\n" + "".join(
+        f"p{i},Volunteer {i},V{i}\n" for i in range(1, 10)
+    )
+    lockers_csv = "locker_id,locker_number\nL1,A\nL2,B\n"
+    consent_csv = "person_id,consent\n" + "".join(
+        f"p{i},{'no' if i == 9 else 'yes'}\n" for i in range(1, 10)
+    )
+
+    census = build_census(
+        duty_csv=duty_csv,
+        lockers_csv=lockers_csv,
+        contacts_csv=contacts_csv,
+        consent_csv=consent_csv,
+        batch="B-2026-12",
+    )
+    print("Consented cells (p8 declined and is excluded):", dict(census.counts))
+    print("Excluded:", [e["person_id"] for e in census.excluded])
+
+    plan = RoundPlan.from_dict(
+        {
+            "base": 4,
+            "rows": ["day", "night"],
+            "columns": ["A", "B"],
+            "row_targets": [4, 4],
+            "column_targets": [4, 4],
+            "max_error": 4,
+            "min_cells": [{"row": "day", "column": "A", "min": 4}],
+            "signatures": ["editor-in-chief"],
+        }
+    )
+    worksheet = worksheet_rows(census, plan, internal=True)
+    sample = worksheet[0]
+    print(
+        f"Internal worksheet (day/A): count {sample['count']}, "
+        f"down {sample['down']}, up {sample['up']}  (never published)"
+    )
+
+    desk = BulletinDesk(state, sealer=SEALER, clock=lambda: NOW)
+    outcome = desk.publish(census, plan)
+    edition = desk.latest()
+    print("Signed edition:", outcome["edition"], "table:", edition["values"])
+    print("Page verifies:", desk.verify_page()["valid"])
+    print("Public page hides exact heads/errors:",
+          "true_counts" not in edition and "cell_errors" not in edition)
+
+    # A consented re-grouping that flips the table cannot keep the agreed pin:
+    # moving p1,p3 to zone B and p6,p7 to zone A yields 1,3 / 3,1.
+    swapped_csv = (
+        duty_csv.replace("day,p1,L1", "day,p1,L2")
+        .replace("day,p3,L1", "day,p3,L2")
+        .replace("night,p6,L2", "night,p6,L1")
+        .replace("night,p7,L2", "night,p7,L1")
+    )
+    swapped = build_census(
+        duty_csv=swapped_csv,
+        lockers_csv=lockers_csv,
+        contacts_csv=contacts_csv,
+        consent_csv=consent_csv,
+        batch="B-2026-12",
+    )
+    try:
+        round_matrix(swapped, plan)
+    except RoundingConflict as conflict:
+        print("Swapped roster -> conflict; least error under the fixed pin:",
+              conflict.detail["min_error_under_margins"],
+              "vs without:", conflict.detail["min_error_without_fixed"])
+
+    answer = desk.resolve_appeal("p1", authorized=True)
+    print("Authorised appeal:", answer["explanation"])
+
+    original = desk.edition(1)["record_digest"]
+    desk.addendum(1, note="late signed clarification", signed_by="editor-late")
+    print("Addendum appended; edition 1 digest unchanged:",
+          desk.edition(1)["record_digest"] == original)
 
 
 if __name__ == "__main__":
